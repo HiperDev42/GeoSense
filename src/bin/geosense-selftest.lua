@@ -1,5 +1,6 @@
 -- geosense-selftest: checks that GeoSense works on this computer (Lua
--- version, modules, and the store writing real files on this disk).
+-- version, modules, and the store and world writing real files on this
+-- disk).
 --
 -- Usage: geosense-selftest [work dir]      (default /tmp/geosense-selftest)
 --
@@ -46,13 +47,15 @@ local function clean()
   filesystem.remove(dir)
 end
 
-local keys, section, interval, DiskStore
+local keys, section, interval, DiskStore, World, Palette
 
 check("modules load", function()
   keys = require("geosense.store.keys")
   section = require("geosense.section")
   interval = require("geosense.interval")
   DiskStore = require("geosense.store.disk")
+  World = require("geosense.world")
+  Palette = require("geosense.palette")
 end)
 
 if failed > 0 then
@@ -127,6 +130,31 @@ check("store: writes, reopens and deletes files in " .. dir, function()
   again:remove(keys.pack(0, 0, 0))
   again:flush()
   expect(filesystem.exists(dir .. "/r.0.0.0.dat"), false, "empty region file deleted")
+  clean()
+end)
+
+check("world: readings, questions and names in " .. dir, function()
+  clean()
+  local function open()
+    return World.new({
+      store = DiskStore.new({ dir = dir, codec = section.codec() }),
+      palette = Palette.new({ file = dir .. "/palette.txt" }),
+      clock = function() return 1 end,
+    })
+  end
+  local w = open()
+  -- a 4x4x4 box below a geolyzer at (0, 0, 0): stone, one ore at (1, -2, 1)
+  local data = {}
+  for n = 1, 64 do data[n] = 1.5 end
+  data[1 + 1 + 4 * 1 + 16 * 2] = 3.0
+  w:observe({ x = 0, y = -4, z = 0, sx = 4, sy = 4, sz = 4 }, data, 0, 0, 0)
+  local ore = World.hardness({ yes = { 3.0 }, no = { 1.5 } })
+  expect((w:query(1, -2, 1, ore)), "yes", "ore")
+  expect((w:query(2, -2, 1, ore)), "no", "stone")
+  expect((w:query(9, -2, 1, ore)), "maybe", "never seen")
+  w:observeExact(0, -1, 0, "solid", { hardness = 1.5, name = "minecraft:stone" })
+  w:close()
+  expect(open():get(0, -1, 0).name, "minecraft:stone", "name after reopening")
   clean()
 end)
 

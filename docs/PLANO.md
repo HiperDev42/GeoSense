@@ -102,7 +102,8 @@ Opcionais:
 src/lib/geosense/            ← LIB INDEPENDENTE (servidor, robô e nó usam)
   interval.lua     ✅ regra de observação: intervalos, interseção, detecção de mudança
   section.lua      ✅ seção 4×4×4 compacta (máscaras de 64 bits + string empacotada)
-  world.lua        lógica do conhecimento: observe/get/find, índices, eventos
+  world.lua        ✅ lógica do conhecimento: observe/query/find, pedidos, eventos (ver 5.14)
+  palette.lua      ✅ nomes de blocos ↔ ids (paleta do mundo, um arquivo)
   store/           ✅ implementado (ver 5.7)
     keys.lua       chaves e índices 0..63
     lru.lua        ordem de uso das regiões
@@ -155,7 +156,7 @@ geosense  ←  geonet  ←  geoserver
 |---|---|---|
 | Regra de observação | `geosense/interval.lua` | como uma leitura atualiza um bloco (6.2) |
 | Registro | `geosense/section.lua` | 64 blocos numa estrutura compacta (formato na 5.4) |
-| Motor (lógica) | `geosense/world.lua` | `observe`, `get`, `find`, índices, eventos de mudança |
+| Motor (lógica) | `geosense/world.lua` | `observe`, `query`, `find`, pedidos, eventos de mudança (5.14) |
 | Armazenamento | `geosense/store/*.lua` | onde os bytes ficam: RAM ou HD (com cache) |
 | Fachada | `geoserver/db.lua` | API única para os serviços do servidor |
 | Acesso remoto | `geonet/server.lua` | leituras/escritas dos robôs pela rede |
@@ -580,6 +581,125 @@ usam um sistema de arquivos falso e um de Linux.
 - Serviços dentro do servidor acessam o banco por chamada de função (sem
   rede), porque o agendador faz acessos demais.
 
+### 5.14 O `world` (implementado)
+
+O `world` é o que os serviços usam. Ele junta o store (onde as seções
+ficam), o modelo do `interval` (como uma leitura atualiza um bloco) e a
+paleta (nomes), e acrescenta o que um serviço precisa: perguntas, buscas,
+eventos de mudança e **pedidos** de conhecimento que ainda não existe.
+
+**O `world` nunca faz scan.** Quem tem geolyzer (sensor, agendador, robô)
+chama `observe` com o que viu. Quem quer saber de um bloco pergunta ao
+`world`; se o que está guardado não basta, abre um pedido e é avisado
+quando os scans resolverem.
+
+#### Perguntas e respostas
+
+Um serviço quase nunca precisa da dureza em si, e sim de uma **decisão**
+("é minério?", "dá para passar?"). Uma pergunta é uma função `q(b)` que
+recebe o bloco (como `world:get`) e responde:
+
+| Resposta | Significado |
+|---|---|
+| `"yes"` / `"no"` | o que está guardado já decide |
+| `"maybe"` | ainda não: mais leituras decidem |
+| `"never"` | leituras nunca decidem (dois candidatos com a mesma dureza, como deepslate e minério, 3,0): só um nome do `analyze` resolve |
+
+Bloco desconhecido, ou com a seção vista há mais de `maxAge` segundos, é
+sempre `"maybe"` (a pergunta nem é feita).
+
+`World.hardness{ yes = {...}, no = {...}, names = {...}, minGap = 0.3 }`
+monta a pergunta comum por dureza:
+
+- `no` se nenhum valor de `yes` cabe no intervalo;
+- `yes` se só valores de `yes` cabem;
+- `never` se cabem valores de `yes` e de `no` mais próximos que `minGap`
+  (o intervalo guardado mais estreito tem ~0,2);
+- `maybe` no resto.
+
+A lista `no` diz o que **mais** pode estar ali (pedra, deepslate...); um
+valor que não está em nenhuma das listas é considerado impossível. Com
+`names`, um bloco que tem nome é decidido pelo nome. `World.solid` responde
+sólido/não sólido.
+
+#### Interface
+
+```lua
+local w = World.new{ store = store, model = interval.model(),
+                     palette = Palette.new{ file = "/home/mapa/palette.txt" },
+                     clock = function() return segundos end, log = fn }
+
+-- observações
+w:observe({x=, y=, z=, sx=, sy=, sz=}, dados, ox, oy, oz, {precise = true})
+    -- dados na ordem do geolyzer (x, depois z, depois y); caixa de qualquer
+    -- tamanho em coordenadas absolutas; (ox, oy, oz) = posição do geolyzer
+    -- → { new, refined, same, changed, skipped, sections }
+w:observeExact(x, y, z, "air"|"solid"|"fluid", {hardness = h, name = "minecraft:..."})
+
+-- leitura (nunca faz scan)
+w:get(x, y, z)            -- { state, lo, hi, exact, name, seen, watched, changedAt }
+w:query(x, y, z, q, {maxAge = s})       -- → resposta, bloco
+w:find(área, q, fn(b, resposta), {answers = {yes = true}, maxAge = s})
+
+-- pedidos
+local req = w:request(área, q, {priority = 2, maxAge = s, timeout = s},
+                      function(req, status) end)   -- "done" | "timeout"
+w:requests()              -- pedidos abertos, maior prioridade primeiro
+w:cancel(req)             -- fecha sem chamar o callback
+w:tick()                  -- expira os pedidos vencidos
+
+-- eventos
+w:on("change", fn(x, y, z, estadoAntigo, estadoNovo))
+w:on("observe", fn(skey, resultado))
+w:off(evento, fn)
+
+w:flush()  w:close()  w:stats()
+```
+
+`área` é `{x1, y1, z1, x2, y2, z2}` (inclusivo, qualquer ordem de cantos).
+`find` só visita seções que já foram observadas: uma área nunca vista não
+devolve nada, e para isso existe o pedido.
+
+#### Pedidos
+
+Um pedido é uma área mais uma pergunta: "me avise quando todo bloco desta
+área for `yes`, `no` ou `never`". Ele guarda, por seção, quantos blocos
+ainda são `maybe` (`req.pending[skey]`). O agendador lê `w:requests()` para
+decidir onde varrer; cada observação de uma seção reavalia só aquela seção
+nos pedidos que a cobrem. Quando nenhuma seção fica pendente, o callback é
+chamado com `"done"` e `req.never` diz quantos blocos só o `analyze`
+resolve. Se a área já está resolvida, o callback roda antes de `request`
+retornar.
+
+#### Tempos e eventos
+
+- `watched`/`seen` de uma seção só mudam quando a caixa cobre a seção
+  **inteira**: uma olhada parcial não prova que o resto continua igual. O
+  `sensor` sempre alinha as caixas com as seções.
+- `change` é disparado para cada bloco que não é mais o que estava guardado
+  (ar ↔ sólido, intervalo incompatível, `observeExact` diferente). Um
+  handler com erro vai para o `log` e não derruba o `world`.
+
+#### Paleta (`geosense/palette.lua`)
+
+Nomes de blocos viram ids de 1 a 65535, iguais no mundo inteiro e nunca
+renumerados. Arquivo texto: a linha `GSP1` e um nome por linha (linha k =
+id k). Um nome novo é gravado **na hora** (são poucos), com a mesma
+gravação atômica das regiões: assim nenhum arquivo de região gravado depois
+cita um id que a paleta do disco não tem.
+
+#### Testes
+
+`tests/sim.lua` simula um mundo e o geolyzer do OC (ar lê 0, o resto lê
+`dureza + u·ruído·d/33`, gerador com semente). `tests/test_world.lua` cobre
+caixas que cruzam seções com coordenadas negativas, a ordem dos dados, o
+bloco do observador, `watched`/`seen`, eventos, a garantia "mundo parado
+nunca gera mudança" com ruído 2 de longe, paleta e recuperação, perguntas,
+`find` recortando a área, e pedidos (convergência de longe, `never`,
+`maxAge`, prazo, cancelamento, prioridade). Defeitos introduzidos de
+propósito (17, como esquecer de recortar a área, ignorar `maxAge`, ordem
+x/y trocada, índice de pedidos sujo) foram todos detectados.
+
 ## 6. Algoritmos
 
 ### 6.1 A API do geolyzer
@@ -821,6 +941,9 @@ pontuação = pedido           × P_PEDIDO          (um robô pediu essa área)
           + perto_de_mudança × P_MUDANÇA         (mudou algo do lado)
 ```
 
+- **Pedido** vem de `world:requests()`: cada pedido aberto diz, por seção,
+  quantos blocos ainda são `maybe` (`req.pending`). Seções com `never` não
+  entram: scan não resolve, só o `analyze` de um robô.
 - **Vigia:** varredura de 1 leitura que percorre todas as seções em ciclo,
   só para pegar ar ↔ sólido.
 - **Ganho** considera a distância: usa o geolyzer mais próximo da seção.
@@ -914,7 +1037,7 @@ Mensagens lidas entre os passos (gancho no `nav`). Ler a posição e chamar
 | Fase | Entrega | Como testar |
 |---|---|---|
 | ~~0~~ | ~~Arrumar o robô antigo~~ — substituída: o código antigo foi para `legacy/` e o projeto recomeça de baixo para cima, pelo store | — |
-| **1** | `geosense`: **store ✅**, **seção ✅**, **interval ✅**, depois `world`, sensor, calibração | simulador com ruído uniforme: convergência, detecção de mudança, memória, persistência |
+| **1** | `geosense`: **store ✅**, **seção ✅**, **interval ✅**, **world ✅**, depois sensor, calibração | simulador com ruído uniforme: convergência, detecção de mudança, memória, persistência |
 | **2** | `geoserver` sozinho com os próprios geolyzers: `db`, agendador, tela, `geoserver sensors` | servidor simulado mapeando minérios em volta, sem robôs |
 | **3** | `geonet` + cliente no robô: observações, área, mudanças | simulador com várias máquinas e modem falso |
 | **4** | `ores`, veios, jobs e `worker` com 1 robô + modo offline | robô simulado minerando veios atribuídos |

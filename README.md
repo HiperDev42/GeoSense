@@ -18,7 +18,8 @@ O plano completo (arquitetura, formatos, algoritmos e fases) está em
 | `geosense/store`: armazenamento do conhecimento de mundo (RAM e disco) | ✅ implementado e testado fora do jogo |
 | `geosense/section`: os 64 blocos de uma seção (máscaras, intervalos, nomes) | ✅ implementado e testado fora do jogo |
 | `geosense/interval`: regra de observação (ruído, interseção, mudanças) | ✅ implementado e testado fora do jogo |
-| `geosense`: `world`, sensor, calibração | ⏳ próxima etapa |
+| `geosense/world`: consultas, buscas, eventos de mudança e pedidos de scan | ✅ implementado e testado fora do jogo |
+| `geosense`: sensor, calibração | ⏳ próxima etapa |
 | `geoserver`, `geonet`, robôs | ⏳ |
 
 No jogo, por enquanto, dá para instalar a lib e rodar o autoteste
@@ -70,9 +71,11 @@ Detalhes:
 src/lib/geosense/store/   armazenamento por regiões (ver docs/PLANO.md, seção 5)
 src/lib/geosense/section.lua  formato de uma seção de 64 blocos (seção 5.4)
 src/lib/geosense/interval.lua regra de observação (seção 6.2)
+src/lib/geosense/world.lua    o "motor": observe, query, find, pedidos, eventos (seção 5.14)
+src/lib/geosense/palette.lua  nomes de blocos ↔ ids, um arquivo por mundo
 src/bin/geosense-selftest.lua autoteste para rodar no jogo
 programs.cfg              definição do pacote OPPM
-tests/                    testes em Lua puro
+tests/                    testes em Lua puro (tests/sim.lua: mundo e geolyzer simulados)
 docs/PLANO.md             plano do projeto
 legacy/                   código do desenho antigo (robô sozinho), para reaproveitar
 ```
