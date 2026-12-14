@@ -919,7 +919,7 @@ Mensagens lidas entre os passos (gancho no `nav`). Ler a posição e chamar
 | **3** | `geonet` + cliente no robô: observações, área, mudanças | simulador com várias máquinas e modem falso |
 | **4** | `ores`, veios, jobs e `worker` com 1 robô + modo offline | robô simulado minerando veios atribuídos |
 | **5** | Vários robôs: reservas, heartbeat, colisões, nó sensor | 3 robôs simulados no mesmo mundo |
-| **6** | Instalador, README e guia de montagem | — |
+| **6** | Distribuição por **OPPM** ✅ (`programs.cfg`, `oppm/setup.lua`, `geosense-selftest`); falta guia de montagem | autoteste no jogo |
 
 Cada fase vira um commit testado. As fases 1 e 2 já entregam algo útil no
 jogo: um servidor que mapeia os minérios em volta.
