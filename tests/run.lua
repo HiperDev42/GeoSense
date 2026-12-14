@@ -5,7 +5,7 @@ package.path = "./src/lib/?.lua;./src/lib/?/init.lua;./tests/?.lua;" .. package.
 
 local T = require("t")
 
-local FILES = { "test_keys", "test_lru", "test_regionfile", "test_store", "test_section" }
+local FILES = { "test_keys", "test_lru", "test_regionfile", "test_store", "test_section", "test_interval" }
 for _, f in ipairs(FILES) do require(f) end
 
 os.exit(T.run(arg[1]) and 0 or 1)

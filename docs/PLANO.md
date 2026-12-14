@@ -100,7 +100,7 @@ Opcionais:
 
 ```
 src/lib/geosense/            ← LIB INDEPENDENTE (servidor, robô e nó usam)
-  interval.lua     regra de leitura: intervalos, interseção, detecção de mudança
+  interval.lua     ✅ regra de observação: intervalos, interseção, detecção de mudança
   section.lua      ✅ seção 4×4×4 compacta (máscaras de 64 bits + string empacotada)
   world.lua        lógica do conhecimento: observe/get/find, índices, eventos
   store/           ✅ implementado (ver 5.7)
@@ -153,7 +153,7 @@ geosense  ←  geonet  ←  geoserver
 
 | Camada de banco | Arquivo | Papel |
 |---|---|---|
-| Regra de um bloco | `geosense/interval.lua` | como se conhece um bloco (`[lo, hi]`) |
+| Regra de observação | `geosense/interval.lua` | como uma leitura atualiza um bloco (6.2) |
 | Registro | `geosense/section.lua` | 64 blocos numa estrutura compacta (formato na 5.4) |
 | Motor (lógica) | `geosense/world.lua` | `observe`, `get`, `find`, índices, eventos de mudança |
 | Armazenamento | `geosense/store/*.lua` | onde os bytes ficam: RAM ou HD (com cache) |
@@ -590,28 +590,189 @@ usam um sistema de arquivos falso e um de Linux.
   (exato).
 - `geolyzer.detect(lado)` → sólido/ar/líquido do bloco adjacente.
 
-### 6.2 Modelo de leitura por intervalos
+### 6.2 Regra de observação (`geosense/interval.lua`)
 
-No OC o ruído é **uniforme e limitado**:
-`leitura = dureza + u × distância × ruído / 33`, com `u ∈ [-1, 1)`.
+O `interval` recebe o que um sensor viu (leitura com ruído ou informação
+exata) e decide **como atualizar o conhecimento** guardado numa seção. Não
+guarda nada, não acessa disco nem rede: só aplica a regra.
+
+#### Responsabilidades
+
+| Faz | Não faz |
+|---|---|
+| Converte leitura + distância em intervalo de dureza | Chamar o geolyzer (é do `sensor`) |
+| Junta o intervalo novo com o guardado (interseção) | Buscar ou gravar seções (é do `world`/`store`) |
+| Decide o estado: ar, sólido, líquido ou bedrock | Decidir se é minério (é do `ores.lua`) |
+| Detecta que um bloco mudou | Disparar eventos (devolve o resultado; o `world` dispara) |
+| Aplica observações exatas (`detect`, `analyze`, bloco quebrado) | Traduzir nomes em ids (é do `world`) |
+
+#### Modelo de ruído
+
+No OC, uma leitura do geolyzer é:
 
 ```
-leitura r de um observador a distância d  →  a = 1,05 × ruído × d / 33
-intervalo da leitura: [r - a, r + a]
-conhecimento do bloco: [lo, hi] = interseção de todas as leituras
+r = dureza + u × ruído × d / 33        u uniforme em [-1, 1)
 ```
+
+`d` é a distância euclidiana entre o observador e o bloco; `ruído` é o fator
+da config do mod (padrão 2), medido pelo `calibrate`. A **meia-largura** de
+uma leitura é:
+
+```
+a(d) = segurança × ruído × d / 33 + folga        (segurança = 1,05; folga = 0,05)
+```
+
+e a leitura prova que `dureza ∈ [r − a, r + a]`.
 
 - **Converge rápido:** a largura cai ~1/n (a média cai só ~1/√n).
 - **Vários observadores** se somam naturalmente; uma leitura de perto
   estreita o intervalo de uma vez.
-- **Mudança:** se o intervalo novo **não cruza** `[lo, hi]`, o bloco mudou →
-  zera, recomeça do intervalo novo e dispara `changed`.
-- **Ar lê exatamente 0**: ar ↔ sólido é detectado com 1 leitura, a qualquer
-  distância.
-- **Leituras exatas** (`detect`/`analyze`, "eu quebrei esse bloco") substituem
-  tudo.
-- Se a calibração mostrar que o ruído não é uniforme, troca-se a função de
-  intervalo por média ± margem; o resto da lib não muda.
+
+Exemplo (diamante, dureza 3,0; ruído 2):
+
+| Leitura | De onde | Intervalo da leitura | Conhecimento |
+|---|---|---|---|
+| 3,90 | servidor, 20 blocos (a ≈ 1,32) | [2,58; 5,22] | [2,5; 5,3] |
+| 2,10 | servidor, 20 blocos | [0,78; 3,42] | [2,5; 3,5] |
+| 2,95 | robô, 3 blocos (a ≈ 0,24) | [2,71; 3,19] | **[2,7; 3,2]** |
+
+(O conhecimento é gravado em décimos, com arredondamento conservador.)
+
+#### Conceitos
+
+**Estado** de um bloco: `unknown`, `air`, `fluid`, `bedrock` ou `solid`.
+
+**Intervalo efetivo** (o que vale para comparar com uma leitura nova):
+
+| Estado | Intervalo efetivo |
+|---|---|
+| `solid` | o `[lo, hi]` guardado |
+| `fluid` | a faixa de líquido (padrão `[90, 110]`) |
+| `bedrock` | `[-1, -1]` |
+| `air` | só é compatível com leitura exatamente 0 |
+
+**Exato** (bit `exact`) = **estado certo**, não dureza certa: `detect()` diz
+com certeza que é sólido, mas não a dureza. A dureza é exata quando
+`lo == hi`. Sólido de dureza desconhecida usa o intervalo "qualquer sólido"
+(padrão `[-1, 3276,7]`).
+
+**Classificação** de um intervalo que não é ar:
+
+```
+lo ≥ 90 e hi ≤ 110   → fluid
+hi < 0               → bedrock
+senão                → solid
+```
+
+#### Interface
+
+```lua
+local interval = require("geosense.interval")
+
+local m = interval.model{
+  noise    = 2,            -- fator de ruído (calibrado)
+  safety   = 1.05,         -- margem multiplicativa
+  slack    = 0.05,         -- margem absoluta
+  fluid    = {90, 110},    -- faixa de líquido
+  anySolid = {-1, 3276.7}, -- sólido de dureza desconhecida
+}
+
+-- funções puras (números)
+m:halfWidth(d)                          --> a
+m:fromReading(r, d)                     --> "air" | lo, hi
+m:classify(lo, hi)                      --> "solid" | "fluid" | "bedrock"
+interval.intersect(lo1, hi1, lo2, hi2, tol)
+    --> lo, hi | nil (disjuntos). Dentro da tolerância, devolve o 1º
+    --  intervalo (o guardado): nunca alarga o conhecimento.
+
+-- aplicar numa seção
+m:observeSection(sec, data, ox, oy, oz, now, opts)
+    -- data[i+1] = leitura do bloco i (ordem da seção; nil/NaN = pular)
+    -- (ox, oy, oz) = observador relativo ao canto da seção (pode ser fora dela)
+    -- opts.precise = true: scan de precisão (atualiza sec.seen)
+    --> { new, refined, same, changed, skipped,   -- contagens
+    --    newMask, changedMask }                   -- bits dos blocos
+
+m:observeExact(sec, i, kind, info, now)
+    -- kind: "air" | "solid" | "fluid";  info: {hardness = h, name = id} (opcional)
+    --> "new" | "refined" | "same" | "changed"
+```
+
+`observeSection` desempacota os intervalos da seção uma vez, aplica as 64
+leituras e reempacota uma vez.
+
+#### Regras: leitura com ruído `(r, d)`
+
+| Estado guardado | `r == 0` (ar) | `r ≠ 0`, intervalos se cruzam | `r ≠ 0`, **não** se cruzam |
+|---|---|---|---|
+| `unknown` | **new** → ar, exato | **new** → classifica `[r−a, r+a]` | — |
+| `air` | **same** | — | **changed** → classifica o intervalo novo |
+| `solid` / `fluid` / `bedrock` | **changed** → ar, exato | **refined** se estreitou (≥ 1 décimo) ou mudou de classe, senão **same** | **changed** → recomeça do intervalo novo |
+
+- Quando o bloco **muda**: o bit `exact` é apagado (salvo se virou ar), o
+  **nome** é apagado e o bit entra em `changedMask`.
+- Estado **exato** cuja interseção passaria para outra classe (ex.: `detect`
+  disse sólido, leituras dizem líquido) também é **changed**.
+- "Se cruzam" usa **tolerância de um décimo** (o passo da quantização), para
+  o arredondamento nunca gerar mudança falsa.
+
+#### Regras: observação exata
+
+| `kind` / `info` | Efeito |
+|---|---|
+| `air` (bloco quebrado, `detect`) | ar, exato. **changed** se antes não era ar |
+| `fluid` (`detect`) | líquido, exato. **changed** se antes não era líquido |
+| `solid` sem dureza (`detect`) | se já era sólido/bedrock: liga `exact` (**refined**). Se era ar/líquido: **changed** → "qualquer sólido", exato |
+| `solid` com `hardness` (`analyze`) | `[h, h]`, exato, classe por `h` (bedrock se `h < 0`). **changed** se `h` estava fora do intervalo guardado |
+| `name` (`analyze`) | grava o id do nome (não em ar) |
+
+#### Tempos (`observeSection`)
+
+- `sec.watched = now` sempre (todo scan confere ar ↔ sólido);
+- `sec.seen = now` se `opts.precise`;
+- `sec.changedAt = now` se algum bloco mudou (também em `observeExact`).
+
+#### Detalhes
+
+- **Bloco do observador:** se `(ox, oy, oz)` cai dentro da seção, aquele
+  bloco é pulado (é o próprio robô ou geolyzer).
+- **Uma caixa de scan é sempre uma seção:** o `sensor` alinha as caixas
+  4×4×4 com as seções, e reordena se a calibração achar outra ordem de
+  índices. `data[i+1]` é sempre o bloco `i`.
+- **Modelo errado:** se o ruído real for maior que o calibrado, blocos vão
+  alternar `changed` sem motivo. As contagens do resultado permitem ao
+  `world` avisar "ruído subestimado, recalibre".
+
+#### Convergência medida (simulação com ruído 2)
+
+Leituras necessárias para o intervalo de um minério deixar de cruzar a rocha
+em volta (mediana; entre parênteses, 90% dos casos):
+
+| Distância | pedra 1,5 × minério 3,0 | deepslate 3,0 × minério 4,5 |
+|---|---|---|
+| 4 blocos | 1 (1) | 1 (1) |
+| 8 blocos | 1 (1) | 1 (1) |
+| 16 blocos | 2 (3) | 2 (4) |
+| 24 blocos | 3 (5) | 3 (6) |
+| 32 blocos | 4 (8) | 4 (6) |
+
+#### Garantia e limite
+
+> **Se o modelo de ruído estiver certo e o bloco não mudar, o intervalo
+> guardado sempre contém a dureza verdadeira, e o bloco nunca é marcado
+> como `changed`.**
+
+**Limite:** quando um bloco é trocado por outro de dureza **próxima** e a
+leitura vem de **longe**, o intervalo novo pode ainda cruzar o antigo. A
+mudança não é percebida nessa leitura e o conhecimento fica errado até uma
+leitura incompatível (de perto, ou algumas de longe) detectar a troca.
+Ar ↔ sólido é sempre detectado na hora.
+
+#### Ruído não uniforme
+
+Se a calibração mostrar outra distribuição (ex.: normal), entra um segundo
+modelo (média ± k·σ) com a mesma interface; `section`, `store` e `world` não
+mudam.
 
 ### 6.3 Seção e região
 
@@ -753,7 +914,7 @@ Mensagens lidas entre os passos (gancho no `nav`). Ler a posição e chamar
 | Fase | Entrega | Como testar |
 |---|---|---|
 | ~~0~~ | ~~Arrumar o robô antigo~~ — substituída: o código antigo foi para `legacy/` e o projeto recomeça de baixo para cima, pelo store | — |
-| **1** | `geosense`: **store ✅**, **seção ✅**, depois intervalos, `world`, sensor, calibração | simulador com ruído uniforme: convergência, detecção de mudança, memória, persistência |
+| **1** | `geosense`: **store ✅**, **seção ✅**, **interval ✅**, depois `world`, sensor, calibração | simulador com ruído uniforme: convergência, detecção de mudança, memória, persistência |
 | **2** | `geoserver` sozinho com os próprios geolyzers: `db`, agendador, tela, `geoserver sensors` | servidor simulado mapeando minérios em volta, sem robôs |
 | **3** | `geonet` + cliente no robô: observações, área, mudanças | simulador com várias máquinas e modem falso |
 | **4** | `ores`, veios, jobs e `worker` com 1 robô + modo offline | robô simulado minerando veios atribuídos |
