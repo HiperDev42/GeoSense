@@ -101,7 +101,7 @@ Opcionais:
 ```
 src/lib/geosense/            ← LIB INDEPENDENTE (servidor, robô e nó usam)
   interval.lua     regra de leitura: intervalos, interseção, detecção de mudança
-  section.lua      seção 4×4×4 compacta (máscaras de 64 bits + string empacotada)
+  section.lua      ✅ seção 4×4×4 compacta (máscaras de 64 bits + string empacotada)
   world.lua        lógica do conhecimento: observe/get/find, índices, eventos
   store/           ✅ implementado (ver 5.7)
     keys.lua       chaves e índices 0..63
@@ -223,12 +223,13 @@ de tradução de 64 posições resolve.
 | `fluid` | 1 bit/bloco (int64) | 8 B | água/lava (≈ 100) | scan ou `detect()` |
 | `bedrock` | 1 bit/bloco (int64) | 8 B | bedrock (-1) | scan |
 | `exact` | 1 bit/bloco (int64) | 8 B | informação certa, não estimada | `detect()`, `analyze()`, bloco quebrado |
-| `iv` | 2 × u16 por bloco (string) | 256 B | intervalo de dureza `[lo, hi]` × 10 | interseção das leituras |
+| `iv` | 2 × i16 por bloco (string) | 256 B (0 se tudo zero) | intervalo de dureza `[lo, hi]` × 10 | interseção das leituras |
 | `names` | esparsa | ~0–15 B | nome do bloco (id na paleta do mundo) | `analyze()` |
 | `seen` | u32 | 4 B | último scan de precisão | agendador |
 | `watched` | u32 | 4 B | última vigia (ar ↔ sólido) | agendador |
 | `changedAt` | u32 | 4 B | última mudança detectada | detecção de mudança |
-| **total** | | **~310 B** | **~5 B por bloco** | |
+| versão | u8 | 1 B | versão do formato + flag "tem `iv`" | — |
+| **total** | | **54 B a ~310 B** | **~1 a 5 B por bloco** | |
 
 #### Máscaras (1 bit por bloco)
 
@@ -274,6 +275,13 @@ lo = floor(dureza_mínima × 10)     ex.: 2,87 → 28
 hi = ceil (dureza_máxima × 10)     ex.: 3,12 → 32     → entre 2,8 e 3,2
 ```
 
+- **Com sinal (i16):** de -3276,8 a 3276,7. Leituras com ruído podem ficar
+  negativas (perto da bedrock, -1). Valores fora da faixa são alargados até o
+  limite, nunca estreitados.
+- **Tolerância de ponto flutuante:** `floor(h×10 + 10⁻⁶)` e
+  `ceil(h×10 − 10⁻⁶)`, para que um resultado de conta como
+  `0.1 + 0.2 = 0.30000000000000004` vire `[0,3; 0,3]` e não `[0,3; 0,4]`.
+
 - **Arredondamento conservador:** `lo` para baixo, `hi` para cima — a
   quantização nunca estreita o intervalo além do que as leituras provam.
 - String de 256 bytes; bloco `i` nos bytes `4i+1 .. 4i+4`:
@@ -282,12 +290,14 @@ hi = ceil (dureza_máxima × 10)     ex.: 3,12 → 32     → entre 2,8 e 3,2
   iv = [lo₀ hi₀][lo₁ hi₁] ... [lo₆₃ hi₆₃]
   ```
   ```lua
-  local lo, hi = string.unpack("<I2I2", sec.iv, 4 * i + 1)
+  local lo, hi = string.unpack("<i2i2", sec.iv, 4 * i + 1)
   ```
 - **String e não tabela:** 256 B contra ~1 KB de uma tabela Lua de 64
   números. Como um scan atualiza os 64 blocos juntos, a string é
   desempacotada, atualizada e reempacotada uma única vez por scan.
 - Para ar, líquido e bedrock o intervalo não é usado (fica zerado).
+- **Seção sem nenhum intervalo** (só ar, líquido ou desconhecido) guarda
+  `iv = nil` e não gasta os 256 bytes, nem em RAM nem no disco.
 
 #### Nomes (só blocos analisados)
 
@@ -305,6 +315,35 @@ arquivo próprio, gerenciado pelo `world`.
 `seen`, `watched` e `changedAt` usam o **relógio próprio do geoserver**
 (segundos de funcionamento acumulados, salvos em disco). `os.time()` não
 serve: segue a hora do jogo, que pula com `/time set` ou quando todos dormem.
+
+#### Codificação em bytes
+
+```
+u8   versão (4 bits baixos) + flag 0x10 = tem iv
+i64  known, air, fluid, bedrock, exact
+u32  seen, watched, changedAt
+256 bytes de iv                       (só com a flag)
+u8   n, depois n × (u8 bloco, u16 id)  nomes, em ordem de bloco
+```
+
+#### API (`geosense/section.lua`, implementada)
+
+```lua
+section.new()                              --> seção vazia
+section.state(sec, i)                      --> "unknown"|"air"|"fluid"|"bedrock"|"solid"
+section.setState(sec, i, estado, lo, hi, exato)
+    -- mantém as invariantes; mudar de estado (ou virar ar) apaga o nome
+section.isExact(sec, i)
+section.interval(sec, i)                   --> lo, hi (dureza)
+section.ivUnpack(sec) / section.ivPack(sec, t)
+    -- os 128 limites quantizados de uma vez: um scan reempacota uma só vez
+section.name(sec, i) / section.setName(sec, i, id | nil)
+section.qlo(h) / section.qhi(h) / section.dq(q)   -- quantização
+section.validate(sec)                      --> true | false, motivo
+section.encode(sec) / section.decode(bytes)
+section.countWide(sec, largura)            --> nº de sólidos incertos
+section.codec{wide = 0.5}                  --> codec para o store (5.7)
+```
 
 ### 5.5 Formato da região (arquivo)
 
@@ -325,14 +364,16 @@ u32  checksum    Adler-32 de tudo que vem antes
 
 Resumo da região (sempre em RAM, mesmo com a região no disco). Os campos são
 definidos pelo codec da seção (ver 5.7); o store só acrescenta `sections`.
-Valores sempre inteiros. Campos previstos:
+Valores sempre inteiros. Campos do codec da seção (`section.codec{wide = 0.5}`):
 
 | Campo | O que é |
 |---|---|
 | `sections` | quantas seções conhecidas |
-| `wide` | blocos sólidos com intervalo ainda **largo** (incerteza genérica, não "talvez minério") |
-| `changes` | mudanças recentes |
-| `oldestSeen` / `oldestWatched` | o que está mais desatualizado |
+| `wide` | blocos sólidos com intervalo mais largo que `wide` (incerteza genérica, não "talvez minério") |
+| `known` | blocos observados (soma) |
+| `oldestSeen` | scan de precisão mais antigo (mínimo; 0 = alguma seção nunca) |
+| `oldestWatched` | vigia mais antiga (mínimo) |
+| `lastChange` | mudança mais recente (máximo) |
 
 Com o resumo, o agendador sabe onde vale a pena olhar sem carregar o mapa
 inteiro e sem a lib saber o que é minério.
@@ -376,7 +417,7 @@ codec.fields = { {"wide", "sum"}, {"oldestSeen", "min"} } -- opcional
 
 O resumo de uma região combina o `contrib` das suas seções com `sum`, `min`
 ou `max`, e o store sempre acrescenta `sections`. O codec real é o
-`geosense.section` (fase 1, próxima etapa); os testes usam um codec simples.
+`section.codec()` (5.4); os testes do store usam um codec simples.
 
 Arquivos:
 
@@ -712,7 +753,7 @@ Mensagens lidas entre os passos (gancho no `nav`). Ler a posição e chamar
 | Fase | Entrega | Como testar |
 |---|---|---|
 | ~~0~~ | ~~Arrumar o robô antigo~~ — substituída: o código antigo foi para `legacy/` e o projeto recomeça de baixo para cima, pelo store | — |
-| **1** | `geosense`: **store ✅**, depois intervalos, seções, `world`, sensor, calibração | simulador com ruído uniforme: convergência, detecção de mudança, memória, persistência |
+| **1** | `geosense`: **store ✅**, **seção ✅**, depois intervalos, `world`, sensor, calibração | simulador com ruído uniforme: convergência, detecção de mudança, memória, persistência |
 | **2** | `geoserver` sozinho com os próprios geolyzers: `db`, agendador, tela, `geoserver sensors` | servidor simulado mapeando minérios em volta, sem robôs |
 | **3** | `geonet` + cliente no robô: observações, área, mudanças | simulador com várias máquinas e modem falso |
 | **4** | `ores`, veios, jobs e `worker` com 1 robô + modo offline | robô simulado minerando veios atribuídos |

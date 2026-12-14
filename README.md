@@ -16,7 +16,8 @@ O plano completo (arquitetura, formatos, algoritmos e fases) está em
 | Parte | Estado |
 |---|---|
 | `geosense/store`: armazenamento do conhecimento de mundo (RAM e disco) | ✅ implementado e testado fora do jogo |
-| `geosense`: intervalos, seções, `world`, sensor, calibração | ⏳ próxima etapa |
+| `geosense/section`: os 64 blocos de uma seção (máscaras, intervalos, nomes) | ✅ implementado e testado fora do jogo |
+| `geosense`: intervalos, `world`, sensor, calibração | ⏳ próxima etapa |
 | `geoserver`, `geonet`, robôs | ⏳ |
 
 Ainda não há nada para rodar no jogo.
@@ -25,6 +26,7 @@ Ainda não há nada para rodar no jogo.
 
 ```
 src/lib/geosense/store/   armazenamento por regiões (ver docs/PLANO.md, seção 5)
+src/lib/geosense/section.lua  formato de uma seção de 64 blocos (seção 5.4)
 tests/                    testes em Lua puro
 docs/PLANO.md             plano do projeto
 legacy/                   código do desenho antigo (robô sozinho), para reaproveitar
