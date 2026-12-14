@@ -103,10 +103,13 @@ src/lib/geosense/            ← LIB INDEPENDENTE (servidor, robô e nó usam)
   interval.lua     regra de leitura: intervalos, interseção, detecção de mudança
   section.lua      seção 4×4×4 compacta (máscaras de 64 bits + string empacotada)
   world.lua        lógica do conhecimento: observe/get/find, índices, eventos
-  store/
-    keys.lua       chave da seção/região, índices 0..63
+  store/           ✅ implementado (ver 5.7)
+    keys.lua       chaves e índices 0..63
+    lru.lua        ordem de uso das regiões
+    base.lua       núcleo do store
     memory.lua     MemoryStore: só RAM, limite opcional
-    regionfile.lua RegionFile: lê/grava um arquivo de região
+    regionfile.lua RegionFile: formato, gravação atômica, recuperação
+    fs.lua         adaptador do sistema de arquivos do OpenOS
     disk.lua       DiskStore: cache LRU de regiões + arquivos no HD
   sensor.lua       embrulha um geolyzer + posição → observações absolutas
   calibrate.lua    ordem dos índices e ruído (vem do geominer atual)
@@ -181,7 +184,7 @@ bloco   (x, y, z)                                   coordenada absoluta do mundo
 seção   (sx, sy, sz) = (x//4, y//4, z//4)           4×4×4 blocos  = 64 blocos
 região  (rx, ry, rz) = (sx//4, sy//4, sz//4)        4×4×4 seções  = 16³ blocos
 
-chave da seção     = um inteiro: x e z com 24 bits cada, y com 8 bits
+chave da seção     = um inteiro: x e z com 24 bits cada, y com 16 bits
 índice na seção    i = (x%4) + 4·(z%4) + 16·(y%4)       → 0..63
 índice na região   j = (sx%4) + 4·(sz%4) + 16·(sy%4)    → 0..63
 ```
@@ -221,7 +224,7 @@ de tradução de 64 posições resolve.
 | `bedrock` | 1 bit/bloco (int64) | 8 B | bedrock (-1) | scan |
 | `exact` | 1 bit/bloco (int64) | 8 B | informação certa, não estimada | `detect()`, `analyze()`, bloco quebrado |
 | `iv` | 2 × u16 por bloco (string) | 256 B | intervalo de dureza `[lo, hi]` × 10 | interseção das leituras |
-| `names` | esparsa | ~0–15 B | nome do bloco (id na paleta da região) | `analyze()` |
+| `names` | esparsa | ~0–15 B | nome do bloco (id na paleta do mundo) | `analyze()` |
 | `seen` | u32 | 4 B | último scan de precisão | agendador |
 | `watched` | u32 | 4 B | última vigia (ar ↔ sólido) | agendador |
 | `changedAt` | u32 | 4 B | última mudança detectada | detecção de mudança |
@@ -289,9 +292,13 @@ hi = ceil (dureza_máxima × 10)     ex.: 3,12 → 32     → entre 2,8 e 3,2
 #### Nomes (só blocos analisados)
 
 `analyze()` só alcança o bloco vizinho, então poucos blocos têm nome. Lista
-esparsa `{ [45] = 3 }` = "bloco 45 é o nome nº 3 da paleta da região". No
-disco: 1 byte de contagem + 3 bytes por bloco (`u8 i`, `u16 id`). Quando há
-nome, ele **vence** o intervalo.
+esparsa `{ [45] = 3 }` = "bloco 45 é o nome nº 3 da paleta". No disco: 1 byte
+de contagem + 3 bytes por bloco (`u8 i`, `u16 id`). Quando há nome, ele
+**vence** o intervalo.
+
+A **paleta é do mundo inteiro**, não da região: há poucos nomes distintos
+(algumas dezenas), e assim o store não precisa entender nomes. Ela fica num
+arquivo próprio, gerenciado pelo `world`.
 
 #### Tempos
 
@@ -311,13 +318,14 @@ Arquivo `regions/r.<rx>.<ry>.<rz>.dat`:
 ```
 "GSR1"           identificador + versão do formato
 i64  present     bit j = seção j da região existe
-     paleta      u16 contagem + nomes de blocos (u8 tamanho + bytes)
-     resumo      contadores da região (abaixo)
+u8   nCampos     resumo: para cada campo, nome (u8 tamanho + bytes) + valor i64
 para cada bit ligado de present, em ordem:  u16 tamanho + bytes da seção
-u32  checksum    soma de verificação do arquivo inteiro
+u32  checksum    Adler-32 de tudo que vem antes
 ```
 
-Resumo da região (sempre em RAM, mesmo com a região no disco):
+Resumo da região (sempre em RAM, mesmo com a região no disco). Os campos são
+definidos pelo codec da seção (ver 5.7); o store só acrescenta `sections`.
+Valores sempre inteiros. Campos previstos:
 
 | Campo | O que é |
 |---|---|
@@ -338,112 +346,131 @@ inteiro e sem a lib saber o que é minério.
 | Veios | derivados; recalculados quando o servidor inicia |
 | Reservas de robôs, blocos protegidos | não descrevem o mundo; ficam em `jobs` e `nav` |
 
-### 5.7 Interface do store
+### 5.7 Interface do store (implementada)
 
 ```lua
-store:get(key)            --> seção | nil
-  -- nil = nunca observada. Devolve A cópia (não um clone): quem altera
+store:get(skey)           --> seção | nil
+  -- nil = nunca guardada. Devolve A cópia (não um clone): quem altera
   -- deve chamar put depois.
-store:put(key, sec)       -- insere/atualiza; marca a região suja; atualiza o resumo
-store:has(key)            --> boolean (sem carregar a região quando possível)
-store:remove(key)         -- esquece a seção
-store:each(area, fn)      -- fn(key, sec) para cada seção existente na área
-store:summary(rkey)       --> resumo da região | nil
-store:flush()             --> nº de regiões gravadas
-store:close()             -- flush + liberar tudo
-store:stats()             --> {regions, sections, hits, misses, evictions, writes}
+store:put(skey, sec)      -- insere/atualiza; marca a região como suja
+store:has(skey)           --> boolean (nunca carrega nada)
+store:remove(skey)        --> boolean (existia?)
+store:each(area, fn)      -- fn(skey, sec) para cada seção na área de blocos
+                          -- {x1, y1, z1, x2, y2, z2} (inclusiva)
+store:summary(rkey)       --> resumo da região (somente leitura) | nil
+store:eachRegion(fn)      -- fn(rkey, resumo) para toda região conhecida
+store:flush()             --> nº de regiões gravadas ou apagadas
+store:close()             -- flush + libera a RAM
+store:stats()             --> {regions, known, sections, hits, misses,
+                          --   reads, writes, evictions}
 ```
 
-Implementações:
+O store não interpreta a seção. Ele recebe um **codec**:
+
+```lua
+codec.encode(sec) -> string
+codec.decode(string) -> sec
+codec.contrib(sec) -> { campo = inteiro, ... }            -- opcional
+codec.fields = { {"wide", "sum"}, {"oldestSeen", "min"} } -- opcional
+```
+
+O resumo de uma região combina o `contrib` das suas seções com `sum`, `min`
+ou `max`, e o store sempre acrescenta `sections`. O codec real é o
+`geosense.section` (fase 1, próxima etapa); os testes usam um codec simples.
+
+Arquivos:
 
 ```
 src/lib/geosense/store/
-  keys.lua        chave da seção/região, índices 0..63 (funções puras)
-  memory.lua      MemoryStore — tabela em RAM, limite opcional (robô e testes)
-  regionfile.lua  RegionFile  — lê/grava UM arquivo de região (formato + segurança)
-  disk.lua        DiskStore   — cache LRU de regiões em RAM + RegionFile por baixo
+  keys.lua        chaves e índices 0..63 (funções puras)
+  lru.lua         ordem de uso (lista duplamente ligada, O(1))
+  base.lua        núcleo: regiões em RAM, LRU, índice, resumos, get/put/...
+  memory.lua      MemoryStore — sem disco (região descartada é esquecida)
+  regionfile.lua  RegionFile  — formato do arquivo, gravação atômica, recuperação
+  fs.lua          adaptador do sistema de arquivos do OpenOS
+  disk.lua        DiskStore   — núcleo + RegionFile (cache LRU de regiões)
 ```
 
 | Quem | Usa |
 |---|---|
-| Servidor | `DiskStore{dir = "/var/geoserver/regions"}` |
-| Robô | `MemoryStore{limite = 512 seções}` |
-| Testes | `MemoryStore` sem limite |
-| Futuro (banco num Server próprio) | `RemoteStore`, mesma interface pela rede |
+| Servidor | `DiskStore.new{dir = "/var/geoserver/regions", codec = ...}` |
+| Robô | `MemoryStore.new{codec = ..., maxRegions = 8}` |
+| Testes | `MemoryStore` sem limite, `DiskStore` com sistema de arquivos falso |
+| Futuro (banco num Server próprio) | um backend remoto com a mesma interface do `RegionFile` |
 
-`RegionFile` não é um store, é a peça de baixo nível do `DiskStore`. Com a
-região como unidade, um disco sem cache leria um arquivo inteiro a cada `get`;
-por isso o cache faz parte do `DiskStore`.
+Opções comuns: `maxRegions`, `minFree` + `freeMemory` (limite pela memória
+livre real), `log(nível, fmt, ...)`, `onEvict(rkey, esquecida)`.
 
-### 5.8 Algoritmos do `DiskStore`
+### 5.8 Algoritmos do store
 
 Estado em RAM:
 
 ```lua
-regions   = {}   -- rkey -> {secs = {[0..63] = seção}, present = int64, dirty = bool}
-lru       = ...  -- lista duplamente ligada de rkeys (mais recente na frente)
-summaries = {}   -- rkey -> resumo; SEMPRE em RAM
-onDisk    = {}   -- rkey -> true; lido do diretório na inicialização
+index   = {}  -- rkey -> {present = int64, summary = tabela, onDisk = bool}
+              --   TODA região conhecida, em RAM ou só no disco
+regions = {}  -- rkey -> {secs = {[j] = seção}, dirty, sumDirty}
+              --   só as regiões carregadas
+lru     = ... -- ordem de uso das regiões carregadas
 ```
 
-**`get(key)`**
+Ao abrir, o `DiskStore` lista o diretório e lê só o **cabeçalho** de cada
+arquivo (primeiros 1024 bytes) para montar o `index`.
+
+**`get(skey)`**
 
 ```
-rk, j = regionOf(key)
+rk, j = regionOf(skey)
+se o bit j de index[rk].present está desligado: devolve nil   -- sem tocar no disco
 r = regions[rk]
-se r existe:                    -- acerto: O(1)
-    lru.paraFrente(rk)
-senão:                          -- falta
-    se onDisk[rk]: r = RegionFile.read(rk)      -- 1 leitura de ~20 KB
-    senão:         r = regiãoVazia()            -- não toca no disco
-    regions[rk] = r; lru.inserirNaFrente(rk)
-    liberarMemóriaSePreciso()
-devolve r.secs[j]               -- pode ser nil
+se não está em RAM: lê o arquivo inteiro e decodifica as seções
+lru.paraFrente(rk); liberarMemóriaSePreciso()
+devolve r.secs[j]
 ```
 
-- **Cache negativo:** região que não existe no HD vira região vazia em RAM.
-- **Decodificação preguiçosa:** a leitura guarda os bytes crus de cada seção;
-  só a seção pedida é decodificada.
+- O `index` faz o papel do **cache negativo**: uma seção ou região ausente
+  nunca causa leitura de arquivo.
+- A decodificação é **imediata** (todas as seções da região), porque o resumo
+  precisa delas e um scan costuma usar as seções vizinhas logo em seguida.
 
-**`put(key, sec)`**
+**`put(skey, sec)`**
 
 ```
-rk, j = regionOf(key)
-r = (mesma carga do get)
-antiga = contribuição de r.secs[j] no resumo (guardada no último put)
-r.secs[j] = sec
-r.present = r.present | (1 << j)
-r.dirty = true
-summaries[rk] += contribuição(sec) - antiga      -- pela diferença, O(1)
-lru.paraFrente(rk)
-liberarMemóriaSePreciso()
+rk, j = regionOf(skey)
+se a região existe (RAM ou disco): carrega como no get   -- para regravar o arquivo inteiro
+senão: cria região vazia em RAM
+r.secs[j] = sec; index[rk].present |= (1 << j)
+r.dirty = true; r.sumDirty = true
+lru.paraFrente(rk); liberarMemóriaSePreciso()
 ```
 
 - **Gravação adiada:** `put` não toca no disco.
 - `put` **sempre reinsere** o objeto: se a região foi descartada entre o `get`
-  e o `put`, nada se perde.
+  e o `put`, ela é recarregada e a seção reinserida; nada se perde.
+- **Resumo preguiçoso:** `put` só marca `sumDirty`. O resumo é recalculado
+  (O(64)) quando alguém pede (`summary`) ou quando a região é gravada. Isso
+  trata `min`/`max` corretamente, o que uma atualização "pela diferença" não
+  conseguiria.
 
 **`liberarMemóriaSePreciso()`**
 
 ```
-enquanto (#regions > maxRegiões) ou (computer.freeMemory() < reservaRAM):
-    rk = lru.último()
-    se regions[rk].dirty: RegionFile.write(rk, regions[rk]); onDisk[rk] = true
-    regions[rk] = nil; lru.remover(rk)
+enquanto há mais de 1 região em RAM e
+      (regiões > maxRegions  ou  freeMemory() < minFree):
+    rk = lru.maisAntiga()             (nunca a região em uso)
+    DiskStore:  se suja, grava; se a gravação falhar, PARA (fica em RAM)
+    MemoryStore: esquece a região (sai também do index)
+    tira da RAM; onEvict(rk, esquecida)
 ```
 
-O limite olha a **memória livre real**, então funciona igual com 1 ou 4
-pentes de memória.
+Se o disco encher, a região fica em RAM acima do limite: é melhor estourar a
+memória temporariamente do que perder conhecimento.
 
-**`flush()`**: grava toda região suja. Chamado pelo geoserver a cada X
-segundos e ao desligar.
+**`flush()`**: grava toda região suja; região que ficou sem seções tem o
+arquivo apagado. O geoserver chama a cada X segundos e ao desligar.
 
-**Uma única cópia em RAM:** o `world` nunca guarda uma seção por conta
-própria; sempre pede ao `store:get`.
+### 5.9 Gravação segura e recuperação (`RegionFile`)
 
-### 5.9 Algoritmos do `RegionFile`
-
-**`write(rk, r)`** — gravação atômica:
+**`write`**:
 
 ```
 1. grava tudo em  r.X.Y.Z.tmp
@@ -451,30 +478,50 @@ própria; sempre pede ao `store:get`.
 3. renomeia       .tmp → .dat
 ```
 
-**`read(rk)`**: lê tudo, confere identificador e checksum. Se inválido, avisa
-no log e trata como região vazia (será escaneada de novo).
+**Ao abrir** (`scan`):
 
-**Recuperação ao iniciar:** `.tmp` sem `.dat` → renomeia o `.tmp`; os dois
-existindo → apaga o `.tmp`. Na pior das hipóteses perde-se **uma região**,
-nunca o mapa inteiro.
-
-### 5.10 `MemoryStore`
-
-```
-get:  secs[key]                                   O(1)
-put:  secs[key] = sec; lru.paraFrente(key)        O(1)
-      passou do limite: remove o último da LRU (esquecido, sem disco)
-flush/close: não fazem nada
-```
-
-### 5.11 Custos
-
-| Operação | Acerto no cache | Falta no cache |
+| Encontrado | Significa | Ação |
 |---|---|---|
-| `get` | O(1) | 1 leitura de arquivo (≤ ~20 KB) |
-| `put` | O(1) | igual ao `get` |
-| descarte | — | 1 gravação, só se a região estiver suja |
-| `flush` | 1 gravação por região suja | — |
+| `.tmp` e `.dat` | queda durante o passo 1 | apaga o `.tmp` (vale a versão antiga) |
+| só `.tmp` | queda entre os passos 2 e 3 | renomeia para `.dat` (vale a versão nova) |
+| cabeçalho inválido | arquivo danificado | renomeia para `.bad` |
+
+**`read`**: confere o checksum do arquivo inteiro. Se não bater, o arquivo vai
+para `.bad`, a região é esquecida e será escaneada de novo. Um `.tmp`
+incompleto de uma região nova cai nesse caso.
+
+Na pior das hipóteses perde-se **uma região**, nunca o mapa inteiro.
+
+### 5.10 Custos
+
+| Operação | Região em RAM | Região só no disco | Seção/região ausente |
+|---|---|---|---|
+| `get` | O(1) | 1 leitura (≤ ~20 KB) | O(1), sem disco |
+| `put` | O(1) | 1 leitura (≤ ~20 KB) | O(1) |
+| `has` | O(1) | O(1) | O(1) |
+| `summary` | O(64) se mudou, senão O(1) | O(1) | O(1) |
+| descarte | 1 gravação se suja | — | — |
+| `flush` | 1 gravação por região suja | — | — |
+
+### 5.11 Testes do store
+
+`lua5.3 tests/run.lua` (Lua puro, fora do jogo). Cobrem:
+
+- chaves, índices e regiões com coordenadas negativas;
+- formato do arquivo, checksum, arquivo cortado;
+- descarte, recarga, limite pela memória livre;
+- quedas de energia simuladas em cada passo da gravação, arquivo corrompido,
+  disco cheio;
+- um teste com **arquivos de verdade** no disco;
+- comparação aleatória (milhares de operações) contra uma tabela simples,
+  com descarte e reaberturas.
+
+Os testes foram conferidos com defeitos introduzidos de propósito (descarte
+sem gravar, resumo desatualizado, `min` trocado por `max`, recuperação errada,
+`has` e `each` sem filtro): todos foram detectados.
+
+O adaptador `fs.lua` do OpenOS **ainda não foi testado no jogo**: os testes
+usam um sistema de arquivos falso e um de Linux.
 
 ### 5.12 Outras "tabelas" do banco
 
@@ -664,8 +711,8 @@ Mensagens lidas entre os passos (gancho no `nav`). Ler a posição e chamar
 
 | Fase | Entrega | Como testar |
 |---|---|---|
-| **0** | Arrumar a base: recriar `geominer.power` (os testes do simulador estão quebrados sem ele) e passar para **coordenadas absolutas** | os 25 testes atuais voltam a passar |
-| **1** | `geosense`: intervalos, seções, `world`, `store` (memory/regionfile/disk), sensor, calibração | simulador com ruído uniforme: convergência, detecção de mudança, memória, persistência |
+| ~~0~~ | ~~Arrumar o robô antigo~~ — substituída: o código antigo foi para `legacy/` e o projeto recomeça de baixo para cima, pelo store | — |
+| **1** | `geosense`: **store ✅**, depois intervalos, seções, `world`, sensor, calibração | simulador com ruído uniforme: convergência, detecção de mudança, memória, persistência |
 | **2** | `geoserver` sozinho com os próprios geolyzers: `db`, agendador, tela, `geoserver sensors` | servidor simulado mapeando minérios em volta, sem robôs |
 | **3** | `geonet` + cliente no robô: observações, área, mudanças | simulador com várias máquinas e modem falso |
 | **4** | `ores`, veios, jobs e `worker` com 1 robô + modo offline | robô simulado minerando veios atribuídos |
@@ -675,19 +722,28 @@ Mensagens lidas entre os passos (gancho no `nav`). Ler a posição e chamar
 Cada fase vira um commit testado. As fases 1 e 2 já entregam algo útil no
 jogo: um servidor que mapeia os minérios em volta.
 
-## 10. Simulador
+## 10. Testes e simulador
 
-`sim/mock.lua` imita as APIs do OpenComputers num mundo de blocos simples.
-Será estendido com:
+Os testes rodam em Lua puro, fora do jogo:
+
+```bash
+lua5.3 tests/run.lua          # todos
+lua5.3 tests/run.lua disco    # só os que têm "disco" no nome
+```
+
+Já existe:
+
+- `tests/t.lua` — mini framework de testes;
+- `tests/fakefs.lua` — sistema de arquivos em memória com simulação de queda
+  de energia e disco cheio;
+- `tests/posixfs.lua` — sistema de arquivos de verdade (Linux).
+
+Para as próximas fases, o simulador antigo (`legacy/sim/mock.lua`, que imita
+as APIs do OpenComputers) será reaproveitado e estendido com:
 
 - geolyzer com ruído uniforme pela distância (como no OC);
 - bloco Geolyzer (posição fixa) para o servidor;
-- **várias máquinas** no mesmo mundo, com modem falso entre elas;
-- sistema de arquivos falso para o `DiskStore`.
-
-```bash
-lua5.3 sim/tests.lua
-```
+- **várias máquinas** no mesmo mundo, com modem falso entre elas.
 
 ## 11. A confirmar no jogo
 

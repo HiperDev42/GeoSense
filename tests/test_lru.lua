@@ -1,0 +1,17 @@
+local T = require("t")
+local LRU = require("geosense.store.lru")
+
+T.test("lru: ordem de uso e remoção", function()
+  local l = LRU.new()
+  T.eq(l:oldest(), nil)
+  l:touch("a"); l:touch("b"); l:touch("c")
+  T.eq(l:oldest(), "a"); T.eq(l:size(), 3)
+  l:touch("a")
+  T.eq(l:oldest(), "b")
+  l:remove("b")
+  T.eq(l:oldest(), "c"); T.eq(l:size(), 2)
+  l:remove("zzz") -- ausente: nada acontece
+  T.eq(l:size(), 2)
+  l:remove("c"); l:remove("a")
+  T.eq(l:oldest(), nil); T.eq(l:size(), 0)
+end)
