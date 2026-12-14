@@ -1,5 +1,4 @@
--- Distribution through OPPM: programs.cfg, oppm/setup.lua and the in-game
--- selftest (run here with stand-ins for the OpenOS "filesystem" and
+-- Distribution through OPPM: programs.cfg and the in-game selftest (run here with stand-ins for the OpenOS "filesystem" and
 -- "computer" libraries).
 local T = require("t")
 
@@ -40,68 +39,6 @@ T.test("pacote: OPPM só desce 1 nível de subpasta em src/lib/geosense", functi
   local h = io.popen("find src/lib/geosense -mindepth 2 -type d")
   local deep = h:read("a"); h:close()
   T.eq(deep, "", "subpastas profundas demais (o OPPM não instalaria)")
-end)
-
--- oppm/setup.lua -------------------------------------------------------------------
-
-local function runSetup(cfgPath)
-  local chunk = assert(loadfile("oppm/setup.lua"))
-  local savedPrint = print
-  print = function() end
-  local ok, code = pcall(chunk, cfgPath, "programs.cfg")
-  print = savedPrint
-  assert(ok, code)
-  return code
-end
-
-T.test("setup: cria o oppm.cfg quando não existe", function()
-  sh("rm -rf " .. TMP .. " && mkdir -p " .. TMP)
-  local cfgPath = TMP .. "/oppm.cfg"
-  T.eq(runSetup(cfgPath), 0)
-  local cfg = parse(readFile(cfgPath))
-  T.eq(cfg.path, "/usr")
-  local want = parse(readFile("programs.cfg"))
-  local got = cfg.repos["HiperDev42/GeoSense"]
-  T.eq(got.geosense.name, want.geosense.name)
-  T.eq(got.geosense.files[":main/src/lib/geosense"], "/lib/geosense")
-  T.eq(readFile(cfgPath .. ".bak"), nil, "nada para guardar")
-end)
-
-T.test("setup: preserva o resto do oppm.cfg, faz backup e é idempotente", function()
-  sh("rm -rf " .. TMP .. " && mkdir -p " .. TMP)
-  local cfgPath = TMP .. "/oppm.cfg"
-  local original = [[
--- my config
-{
-  path="/home",
-  repos={
-    ["Someone/Other"] = { ["thing"] = { files = { ["master/a.lua"] = "/bin" } } },
-    ["hiperdev42/geosense"] = { ["old"] = { files = {} } },
-  }
-}]]
-  writeFile(cfgPath, original)
-  T.eq(runSetup(cfgPath), 0)
-  T.eq(readFile(cfgPath .. ".bak"), original, "backup do original")
-  local cfg = parse(readFile(cfgPath))
-  T.eq(cfg.path, "/home")
-  T.eq(cfg.repos["Someone/Other"].thing.files["master/a.lua"], "/bin")
-  T.eq(cfg.repos["hiperdev42/geosense"], nil, "entrada com outra caixa removida")
-  T.ok(cfg.repos["HiperDev42/GeoSense"].geosense)
-  local first = readFile(cfgPath)
-  T.eq(runSetup(cfgPath), 0)
-  T.eq(readFile(cfgPath), first, "rodar de novo não muda nada")
-end)
-
-T.test("setup: não estraga um oppm.cfg que não consegue ler", function()
-  sh("rm -rf " .. TMP .. " && mkdir -p " .. TMP)
-  local cfgPath = TMP .. "/oppm.cfg"
-  writeFile(cfgPath, "{ path = ")
-  local olderr = io.stderr
-  io.stderr = { write = function() end } -- silence the expected message
-  local code = runSetup(cfgPath)
-  io.stderr = olderr
-  T.eq(code, 1)
-  T.eq(readFile(cfgPath), "{ path = ", "arquivo intacto")
 end)
 
 -- selftest (with OpenOS stand-ins) ---------------------------------------------------

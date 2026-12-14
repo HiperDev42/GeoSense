@@ -29,15 +29,12 @@ No jogo, por enquanto, dá para instalar a lib e rodar o autoteste
 Precisa de um computador com **OpenOS**, **Internet Card** e a **CPU em
 Lua 5.3** (com a CPU na mão: shift + clique direito para trocar).
 
-1. Registre o pacote no OPPM (uma vez só):
+1. Registre o repositório no OPPM (uma vez só). Escreva o nome **com estas
+   maiúsculas**: o OPPM compara o nome com os endereços que o GitHub devolve.
 
    ```
-   wget -f https://raw.githubusercontent.com/HiperDev42/GeoSense/main/oppm/setup.lua /tmp/geosense-setup.lua
-   /tmp/geosense-setup.lua
+   oppm register HiperDev42/GeoSense
    ```
-
-   O script acrescenta a definição do pacote ao `/etc/oppm.cfg`, mantendo o
-   que já existia, e guarda a versão anterior em `/etc/oppm.cfg.bak`.
 
 2. Instale e teste:
 
@@ -56,10 +53,10 @@ Os arquivos vão para `/usr/lib/geosense/` e `/usr/bin/geosense-selftest.lua`.
 
 Detalhes:
 
-- O pacote é definido no `/etc/oppm.cfg` porque o OPPM só lê `programs.cfg`
-  da lista central do OpenPrograms na branch `master`, e este repositório
-  usa `main`. A definição oficial fica em [`programs.cfg`](programs.cfg);
-  rode o `setup.lua` de novo se ela mudar.
+- O `oppm register` (versões novas do OPPM) lê o [`programs.cfg`](programs.cfg)
+  do GitHub a cada `install`/`update`, então mudanças na definição do pacote
+  chegam sozinhas. Ele procura o arquivo na branch `master`; este repositório
+  usa `main`, e o GitHub atende `master` como apelido da branch principal.
 - A pasta da lib é instalada inteira (`:main/src/lib/geosense`): arquivos
   novos chegam com `oppm update` sem mexer na configuração. Para isso o OPPM
   consulta a API do GitHub, que aceita 60 consultas por hora por IP sem
@@ -75,7 +72,6 @@ src/lib/geosense/section.lua  formato de uma seção de 64 blocos (seção 5.4)
 src/lib/geosense/interval.lua regra de observação (seção 6.2)
 src/bin/geosense-selftest.lua autoteste para rodar no jogo
 programs.cfg              definição do pacote OPPM
-oppm/setup.lua            registra o pacote no /etc/oppm.cfg
 tests/                    testes em Lua puro
 docs/PLANO.md             plano do projeto
 legacy/                   código do desenho antigo (robô sozinho), para reaproveitar
